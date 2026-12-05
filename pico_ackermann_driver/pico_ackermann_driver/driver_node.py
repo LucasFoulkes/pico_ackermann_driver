@@ -7,6 +7,7 @@ import time
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 import serial
 from std_msgs.msg import Float32
@@ -64,7 +65,7 @@ def release_port(port, drain_s=0.0):
 
 
 class PicoAckermannDriver(Node):
-    """Own the Pico serial port and enforce per-channel input timeouts."""
+    """Own the Pico serial port: each command to it once, as it comes; its state reported."""
 
     def __init__(self):
         super().__init__('pico_ackermann_driver')
@@ -77,10 +78,8 @@ class PicoAckermannDriver(Node):
         # Commands go to the Pico as they arrive, and only then: nothing here repeats one. This rate
         # is for reading the port, /actuators/state and an idle channel's stop. (Until 2026-12-05 the
         # latest command was sent again at this rate while it was younger than input_timeout: then a
-        # sender that went quiet was only noticed here, and the Pico's watchdog never saw it.) (the Pico stops a
-        # channel after ~0.5 s without one), stops stale channels, reads the port and publishes
-        # /actuators/state. At 50 Hz the wake-ups of this Python node, not the serial writes,
-        # were its CPU (2026-09-30).
+        # sender that went quiet was only noticed here, and the Pico's watchdog never saw it.)
+        # At 50 Hz the wake-ups of this Python node, not the serial writes, were its CPU (2026-09-30).
         send_hz = self.declare_parameter('send_hz', 10.0).value
         self.command_limit = self.declare_parameter(
             'command_limit', 1.0).value
@@ -95,8 +94,11 @@ class PicoAckermannDriver(Node):
         # from neutral. The setting is here; the ramp is done by the Pico, which is told this value
         # every second (a Pico that reset has forgotten it): there it is smooth, a step every pass of
         # its loop. (Done here it would be one step for every command that comes, ten a second.)
+        # It can be changed while driving (ros2 param set, or a controller): the Pico is told at the
+        # next tick.
         self.throttle_ramp = self.declare_parameter('throttle_ramp', 0.0).value
         self.ramp_told_at = 0.0  # monotonic time the Pico was last told it
+        self.add_on_set_parameters_callback(self.on_parameters)
 
         if not channels:
             raise ValueError('channels must not be empty')
@@ -165,6 +167,18 @@ class PicoAckermannDriver(Node):
             if self.delivered.get(channel) != prev:
                 self.publish_state()
 
+    def on_parameters(self, parameters):
+        """throttle_ramp may change while running; the Pico is told at the next tick."""
+        for parameter in parameters:
+            if parameter.name != 'throttle_ramp':
+                continue
+            value = parameter.value
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                return SetParametersResult(successful=False, reason='throttle_ramp: a number, 0 or more')
+            self.throttle_ramp = float(value)
+            self.ramp_told_at = 0.0
+        return SetParametersResult(successful=True)
+
     def send_command(self, channel, value):
         """Write a command; on success record the value the Pico parses as delivered."""
         text = f'{value:.5f}'
@@ -182,7 +196,7 @@ class PicoAckermannDriver(Node):
         return True
 
     def tick(self):
-        """Refresh fresh channels; stop the others, repeating it for a Pico that reset."""
+        """Ten times a second: the port, the ramp setting, an idle channel's stop, the state."""
         self.check_owners()
         if self.serial_port is None:
             self.connect()

@@ -311,3 +311,17 @@ def test_the_throttle_asked_is_the_throttle_sent(monkeypatch):
     n.on_command('throttle',NS(data=1.))
     n.on_command('throttle',NS(data=-1.))
     assert port.written==[b'throttle 1.00000\n',b'throttle -1.00000\n']
+
+
+def test_a_ramp_changed_while_running_reaches_the_pico_at_the_next_tick(monkeypatch):
+    from types import SimpleNamespace as NS
+    clock=use_clock(monkeypatch,100.)
+    port=FakePort()
+    n=make_driver(serial_port=port,pico_running=True,watch_pico=lambda:None,throttle_ramp=2.,channels={},ramp_told_at=0.)
+    n.tick()
+    clock.t=100.1
+    assert n.on_parameters([NS(name='throttle_ramp',value=0.5)]).successful
+    n.tick()
+    assert port.written==[b'throttle_ramp 2.000\n',b'throttle_ramp 0.500\n']
+    assert not n.on_parameters([NS(name='throttle_ramp',value=-1.)]).successful
+    assert n.throttle_ramp==.5

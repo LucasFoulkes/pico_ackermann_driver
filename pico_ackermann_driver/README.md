@@ -39,6 +39,8 @@ speeding up, and reversing, by at most that many command units a second; with
 a ramp a reversal starts from neutral, and slowing is always at once. Off (0)
 by default: the command asked is the pulse sent. The driver tells the Pico the
 value every second, and the Pico does the ramp, a step every pass of its loop.
+It can be changed while running (`ros2 param set /pico_ackermann_driver
+throttle_ramp 1.0`, or a controller doing the same): no flashing.
 Steering and throttle use independent watchdog timestamps. A throttle `stop`
 holds neutral at once (pulses continue, so the ESC stays armed; whether the
 car holds on a slope depends on the ESC's drag brake); a steering `stop` ends
