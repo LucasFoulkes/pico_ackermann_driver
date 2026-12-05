@@ -146,18 +146,42 @@ def changes(pulses):
     return [pulse for i, pulse in enumerate(pulses) if i == 0 or pulse != pulses[i - 1]]
 
 
-def test_a_throttle_command_is_the_pulse_at_once(monkeypatch):
-    # no ramp in the firmware: how the throttle is let out is the driver's (throttle_ramp)
+RAMP = [(0, b'throttle_ramp 2\n')]     # as the driver says it, before the commands
+# One loop pass is at most about 21 fake ms; at 2 units/s and 500 us per unit
+# a ramp step is then at most about 21 us.
+MAX_RAMP_STEP_NS = 25_000
+
+
+def test_until_it_is_told_a_ramp_a_command_is_the_pulse_at_once(monkeypatch):
     pulses = throttle_ns(run_firmware(monkeypatch, every_100_ms(b'throttle 1\n', 0, 300)))
     assert changes(pulses) == [NEUTRAL, 2_000_000]
-    pulses = throttle_ns(run_firmware(monkeypatch, [(0, b'throttle 1\n'), (100, b'throttle 0.1\n')]))
-    assert changes(pulses) == [NEUTRAL, 2_000_000, NEUTRAL + 50_000]
-
-
-def test_a_reversal_is_at_once_too(monkeypatch):
-    # no pause at neutral in the firmware: that is the driver's (neutral_on_reverse)
     reverse = every_100_ms(b'throttle 1\n', 0, 400) + every_100_ms(b'throttle -1\n', 400, 700)
     assert changes(throttle_ns(run_firmware(monkeypatch, reverse))) == [NEUTRAL, 2_000_000, 1_000_000]
+
+
+def test_told_a_ramp_the_throttle_rises_smoothly(monkeypatch):
+    pulses = throttle_ns(run_firmware(monkeypatch, RAMP + every_100_ms(b'throttle 1\n', 100, 400)))
+    assert pulses == sorted(pulses)
+    assert max(b - a for a, b in zip(pulses, pulses[1:])) <= MAX_RAMP_STEP_NS   # many small steps, not one a command
+    assert NEUTRAL < max(pulses) < 2_000_000  # 300 ms is not enough for full
+
+
+def test_with_a_ramp_slowing_is_at_once_and_a_reversal_starts_from_neutral(monkeypatch):
+    slow = RAMP + every_100_ms(b'throttle 1\n', 100, 500) + [(550, b'throttle 0.1\n')]
+    pulses = throttle_ns(run_firmware(monkeypatch, slow))
+    slowed = pulses.index(NEUTRAL + 50_000)
+    assert pulses[slowed - 1] > NEUTRAL + 300_000 and set(pulses[slowed:]) == {NEUTRAL + 50_000}
+    reverse = RAMP + every_100_ms(b'throttle 1\n', 100, 500) + every_100_ms(b'throttle -1\n', 500, 800)
+    pulses = throttle_ns(run_firmware(monkeypatch, reverse))
+    first_back = next(i for i, pulse in enumerate(pulses) if pulse < NEUTRAL)
+    assert pulses[first_back - 1] > NEUTRAL + 300_000
+    assert pulses[first_back] >= NEUTRAL - MAX_RAMP_STEP_NS  # no jump into reverse
+    assert min(pulses) < NEUTRAL - 100_000  # then it ramps on
+
+
+def test_the_ramp_setting_does_not_feed_the_watchdog(monkeypatch):
+    told = [(0, b'throttle 0.2\n')] + [(ms, b'throttle_ramp 2\n') for ms in range(100, 1000, 100)]
+    assert throttle_ns(run_firmware(monkeypatch, told))[-1] == NEUTRAL
 
 
 def test_invert_mirrors_the_throttle_about_neutral(monkeypatch):

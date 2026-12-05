@@ -18,8 +18,9 @@ owns GPIO assignments, PWM timing, actuator limits, and the final watchdog.
 - Pico throttle output: GP8, 50 Hz pulses to the truck's brushed ESC,
   1500 us neutral, 2000-1000 us at commands -1 and 1 (inverted: this ESC
   drives forward on the short pulses)
-- The firmware applies a throttle command at once: no ramp, no pause before
-  reversing (both are the driver's, below)
+- Throttle ramp, done by the firmware at the rate the driver tells it
+  (`throttle_ramp <units a second>`, a setting line that does not feed the
+  watchdog): none until told, and none at 0
 
 Each command is written to the Pico as it arrives and reported on `/actuators/state`.
 It is written once: nothing repeats it. Commands must arrive continuously,
@@ -33,10 +34,11 @@ the driver reports the channel stopped and sends its `stop` again every second
 command (NaN, inf) sends the `stop` at once. The value reported delivered is
 the one written, after the limits, the ramp and rounding to 5 decimals.
 
-The throttle is let out by the driver: `throttle_ramp` (speeding up by at most
-that many command units a second; slowing is always at once) and
-`neutral_on_reverse` (one command at neutral before the other direction). Both
-are off by default: the command asked is the command sent.
+How fast the throttle is let out is the driver's setting, `throttle_ramp`:
+speeding up, and reversing, by at most that many command units a second; with
+a ramp a reversal starts from neutral, and slowing is always at once. Off (0)
+by default: the command asked is the pulse sent. The driver tells the Pico the
+value every second, and the Pico does the ramp, a step every pass of its loop.
 Steering and throttle use independent watchdog timestamps. A throttle `stop`
 holds neutral at once (pulses continue, so the ESC stays armed; whether the
 car holds on a slope depends on the ESC's drag brake); a steering `stop` ends
@@ -102,8 +104,7 @@ Parameters (defaults; override with `--ros-args -p name:=value`):
 | `send_hz` | `10.0` | Keep-alive, port read and `/actuators/state` rate |
 | `command_limit` | `1.0` | Clamp on commands, in `(0, 1]` |
 | `input_timeout` | `0.5` | The firmware's watchdog: from then on a channel is reported stopped |
-| `throttle_ramp` | `0.0` | Command units a second when speeding up; 0: at once |
-| `neutral_on_reverse` | `false` | One command at neutral before the other direction |
+| `throttle_ramp` | `0.0` | Command units a second when speeding up or reversing, done by the Pico; 0: at once |
 
 On the robot the complete system is started by the `lukuma` package's
 `drive.launch.py`, which passes its own parameter file.

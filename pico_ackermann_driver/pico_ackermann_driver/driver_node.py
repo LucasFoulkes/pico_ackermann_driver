@@ -90,12 +90,13 @@ class PicoAckermannDriver(Node):
         # channel is REPORTED stopped, and from when the Pico is told so again each second.
         self.input_timeout = self.declare_parameter(
             'input_timeout', 0.5).value
-        # How the throttle is let out (here, not in the firmware): speeding up by at most this many
-        # command units a second (0: at once; slowing is always at once), and one command at neutral
-        # before the other direction.
+        # How fast the throttle is let out: speeding up, and reversing, by at most this many command
+        # units a second (0: at once); slowing is always at once, and with a ramp a reversal starts
+        # from neutral. The setting is here; the ramp is done by the Pico, which is told this value
+        # every second (a Pico that reset has forgotten it): there it is smooth, a step every pass of
+        # its loop. (Done here it would be one step for every command that comes, ten a second.)
         self.throttle_ramp = self.declare_parameter('throttle_ramp', 0.0).value
-        self.neutral_on_reverse = self.declare_parameter('neutral_on_reverse', False).value
-        self.throttle_out = (0.0, None)  # the throttle last sent, and when (monotonic ns)
+        self.ramp_told_at = 0.0  # monotonic time the Pico was last told it
 
         if not channels:
             raise ValueError('channels must not be empty')
@@ -157,30 +158,12 @@ class PicoAckermannDriver(Node):
             return
         limit = getattr(self, 'channel_limits', {}).get(channel, self.command_limit)
         state[:] = [clamp_command(message.data, limit), now, None]
-        if channel == 'throttle':
-            state[0] = self.let_out(state[0], now)
         # Out now, not at the next keep-alive tick; only publish state immediately when the
         # delivered value actually changed (tick() already publishes steady state at send_hz).
         prev = self.delivered.get(channel)
         if not self.command_conflict and self.send_command(channel, state[0]):
             if self.delivered.get(channel) != prev:
                 self.publish_state()
-
-    def let_out(self, wanted, now):
-        """The throttle to send for the one asked: the ramp and the neutral before reversing."""
-        ramp = getattr(self, 'throttle_ramp', 0.0)
-        last, at = getattr(self, 'throttle_out', (0.0, None))
-        if at is None or now - at >= int(self.input_timeout * 1_000_000_000):
-            last, elapsed = 0.0, 0.1  # the Pico has stopped it since: from neutral, one command's worth
-        else:
-            elapsed = (now - at) / 1e9
-        if getattr(self, 'neutral_on_reverse', False) and wanted * last < 0:
-            wanted = 0.0
-        elif ramp > 0 and abs(wanted) > abs(last):
-            step = ramp * elapsed
-            wanted = last + max(-step, min(step, wanted - last))
-        self.throttle_out = (wanted, now)
-        return wanted
 
     def send_command(self, channel, value):
         """Write a command; on success record the value the Pico parses as delivered."""
@@ -206,6 +189,9 @@ class PicoAckermannDriver(Node):
         else:
             self.watch_pico()
 
+        if self.serial_port is not None and time.monotonic() - getattr(self, 'ramp_told_at', 0.0) >= 1.0:
+            self.ramp_told_at = time.monotonic()
+            self.send(f"throttle_ramp {getattr(self, 'throttle_ramp', 0.0):.3f}\n")
         now = time.monotonic_ns()
         timeout_ns = int(self.input_timeout * 1_000_000_000)
         for channel, (value, updated_ns, stopped_ns) in self.channels.items():

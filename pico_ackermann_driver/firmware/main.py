@@ -36,11 +36,13 @@ THROTTLE_FREQ_HZ = 50
 THROTTLE_NEUTRAL_US = 1500
 THROTTLE_SPAN_US = 500  # pulse at command 1 is NEUTRAL + SPAN, at -1 NEUTRAL - SPAN
 THROTTLE_INVERT = True  # this ESC drives forward on the short pulses (2026-10-14)
-# No ramp and no pause before reversing here (until 2026-12-05 there were): a
-# command is the pulse, at once. How the throttle is let out is the driver's
-# business (its throttle_ramp and neutral_on_reverse); this firmware keeps only
-# what must hold when the computer above it is gone: neutral from boot, and the
-# watchdog.
+# How fast the throttle is let out is the driver's setting (its throttle_ramp),
+# sent here as the line "throttle_ramp <units a second>": until it is told, and
+# at 0, a command is the pulse at once. The ramp itself is done here, where the
+# pulses are made, so that it is smooth (a step every pass of the loop, not one
+# for every command that arrives). With a ramp, speeding up and reversing are
+# limited to that many command units a second and a reversal starts from
+# neutral; slowing towards neutral is always at once.
 
 
 class Servo:
@@ -73,7 +75,7 @@ class Servo:
 
 
 class Esc:
-    """Drive a brushed RC ESC in forward/reverse mode: a command is the pulse."""
+    """Drive a brushed RC ESC in forward/reverse mode, at the ramp it was told."""
 
     def __init__(self, pin, neutral_us, span_us, freq, invert=False):
         # Neutral pulses from boot: the ESC arms only after it sees neutral,
@@ -81,14 +83,30 @@ class Esc:
         self.neutral_us = neutral_us
         self.span_us = span_us
         self.invert = invert
+        self.ramp_per_s = 0.0  # none until the driver says (throttle_ramp)
+        self.target = 0.0
         self.value = 0.0
+        self.last_ms = ticks_ms()
         self.pwm = PWM(Pin(pin), freq=freq, duty_u16=0)
         self.write()
 
     def set_command(self, value):
-        """Set the output at once, clamped to the command limit."""
+        """Set the target the output goes to, clamped to the command limit."""
         value = max(-COMMAND_LIMIT, min(COMMAND_LIMIT, value))
-        self.value = -value if self.invert else value
+        self.target = -value if self.invert else value
+        self.update(ticks_ms())
+
+    def update(self, now):
+        """Move the output towards the target; call it every loop pass."""
+        elapsed = ticks_diff(now, self.last_ms)
+        self.last_ms = now
+        if self.ramp_per_s <= 0 or abs(self.target) <= abs(self.value) and self.target * self.value >= 0:
+            self.value = self.target  # no ramp, or slowing: at once
+        else:
+            if self.target * self.value < 0:
+                self.value = 0.0  # a reversal first drops to neutral
+            step = self.ramp_per_s * elapsed / 1000
+            self.value += max(-step, min(step, self.target - self.value))
         self.write()
 
     def write(self):
@@ -96,6 +114,7 @@ class Esc:
 
     def stop(self):
         """Hold neutral at once; pulses continue so the ESC stays armed."""
+        self.target = 0.0
         self.value = 0.0
         self.write()
 
@@ -116,6 +135,7 @@ CHANNELS = {
         THROTTLE_INVERT,
     ),
 }
+throttle = CHANNELS['throttle']
 
 last_ok = {}
 enabled = {}
@@ -155,6 +175,15 @@ try:
                 line = ''
             buffer = b''
             parts = line.split()
+            if len(parts) == 2 and parts[0] == 'throttle_ramp':
+                # a setting, not a command: it does not feed the watchdog
+                try:
+                    ramp = float(parts[1])
+                except ValueError:
+                    continue
+                if isfinite(ramp) and ramp >= 0:
+                    throttle.ramp_per_s = ramp
+                continue
             if len(parts) != 2 or parts[0] not in CHANNELS:
                 continue
 
@@ -184,6 +213,7 @@ try:
             ):
                 device.stop()
                 enabled[name] = False
+        throttle.update(now)
 
         sleep_ms(1)
 finally:
