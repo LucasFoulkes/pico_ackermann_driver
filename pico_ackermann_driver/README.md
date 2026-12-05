@@ -18,17 +18,25 @@ owns GPIO assignments, PWM timing, actuator limits, and the final watchdog.
 - Pico throttle output: GP8, 50 Hz pulses to the truck's brushed ESC,
   1500 us neutral, 2000-1000 us at commands -1 and 1 (inverted: this ESC
   drives forward on the short pulses)
-- Throttle ramp: speeding up and reversing at most 2 units/s (0 to full in
-  0.5 s); slowing towards neutral is immediate
+- The firmware applies a throttle command at once: no ramp, no pause before
+  reversing (both are the driver's, below)
 
-Each command is written to the Pico as it arrives and reported on `/actuators/state`;
-the driver resends the latest one at `send_hz` (10 Hz) to keep the Pico's watchdog fed.
-Commands must arrive continuously. After 250 ms without a ROS command, the
-driver sends that channel's `stop`, and repeats it every second while the
-channel stays idle; a non-finite command (NaN, inf) sends it at once. The
-value reported delivered is the one written, after `command_limit` and
-rounding to 5 decimals. After approximately 520 ms without a
-valid serial command, the Pico independently stops the affected output.
+Each command is written to the Pico as it arrives and reported on `/actuators/state`.
+It is written once: nothing repeats it. Commands must arrive continuously,
+because **the Pico is the one place that decides "no command: stop"**: after
+approximately 520 ms without a valid serial command it stops the affected
+output by itself. It is the last in the chain, so whichever link before it
+goes quiet (the sender, this driver, the USB cable), it hears nothing and
+stops. The driver's `input_timeout` must be the firmware's value: from then on
+the driver reports the channel stopped and sends its `stop` again every second
+(which is also how an unplugged Pico is noticed while idle). A non-finite
+command (NaN, inf) sends the `stop` at once. The value reported delivered is
+the one written, after the limits, the ramp and rounding to 5 decimals.
+
+The throttle is let out by the driver: `throttle_ramp` (speeding up by at most
+that many command units a second; slowing is always at once) and
+`neutral_on_reverse` (one command at neutral before the other direction). Both
+are off by default: the command asked is the command sent.
 Steering and throttle use independent watchdog timestamps. A throttle `stop`
 holds neutral at once (pulses continue, so the ESC stays armed; whether the
 car holds on a slope depends on the ESC's drag brake); a steering `stop` ends
@@ -93,7 +101,9 @@ Parameters (defaults; override with `--ros-args -p name:=value`):
 | `baud` | `115200` | Serial baud rate (USB CDC ignores it) |
 | `send_hz` | `10.0` | Keep-alive, port read and `/actuators/state` rate |
 | `command_limit` | `1.0` | Clamp on commands, in `(0, 1]` |
-| `input_timeout` | `0.25` | Seconds without a ROS command before a channel is stopped |
+| `input_timeout` | `0.5` | The firmware's watchdog: from then on a channel is reported stopped |
+| `throttle_ramp` | `0.0` | Command units a second when speeding up; 0: at once |
+| `neutral_on_reverse` | `false` | One command at neutral before the other direction |
 
 On the robot the complete system is started by the `lukuma` package's
 `drive.launch.py`, which passes its own parameter file.

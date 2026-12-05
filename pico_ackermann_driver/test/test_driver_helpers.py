@@ -50,7 +50,7 @@ def make_driver(**attributes):
     vars(node).update(
         port='/dev/pico',baud=115200,serial_port=None,connect_error=None,delivered={},
         channels={'steering':[0.,None,None],'throttle':[0.,None,None]},command_conflict=False,
-        command_limit=1.,input_timeout=.25,pico_running=False,pico_restart_at=0.,
+        command_limit=1.,input_timeout=.5,pico_running=False,pico_restart_at=0.,
         pico_answered=False,pico_output=b'',log=log,published=published,
         get_logger=lambda:logger,check_owners=lambda:None,
         get_clock=lambda:NS(now=lambda:NS(to_msg=Time)),state_pub=NS(publish=published.append))
@@ -100,7 +100,7 @@ def test_an_idle_channel_is_stopped_again_every_second(monkeypatch):
     clock=use_clock(monkeypatch,100.)
     port=FakePort()
     n=make_driver(serial_port=port,pico_running=True,watch_pico=lambda:None,
-                  channels={'throttle':[.3,round(99.5e9),None]})
+                  channels={'throttle':[.3,round(99.4e9),None]})
     n.tick()
     assert port.written==[b'throttle stop\n']
     clock.t=100.9
@@ -273,3 +273,59 @@ def test_connect_restarts_the_pico_and_waits_for_a_quiet_second(monkeypatch):
     clock.t=101.
     n.watch_pico()
     assert n.pico_running
+
+
+def test_a_command_is_never_sent_twice(monkeypatch):
+    # The Pico's watchdog is the one thing that stops the car when commands stop coming, so nothing
+    # before it may keep an old command alive.
+    from types import SimpleNamespace as NS
+    clock=use_clock(monkeypatch,100.)
+    port=FakePort()
+    n=make_driver(serial_port=port,pico_running=True,watch_pico=lambda:None)
+    n.on_command('throttle',NS(data=.3))
+    for clock.t in (100.1,100.2,100.3,100.4):
+        n.tick()
+    assert [line for line in port.written if line.startswith(b'throttle')]==[b'throttle 0.30000\n']
+
+
+def test_the_throttle_is_let_out_at_the_ramp_and_taken_back_at_once(monkeypatch):
+    from types import SimpleNamespace as NS
+    clock=use_clock(monkeypatch,100.)
+    port=FakePort()
+    n=make_driver(serial_port=port,pico_running=True,throttle_ramp=2.)
+    for clock.t,asked in ((100.,1.),(100.1,1.),(100.2,1.),(100.3,.1)):
+        n.on_command('throttle',NS(data=asked))
+    assert port.written==[b'throttle 0.20000\n',b'throttle 0.40000\n',b'throttle 0.60000\n',b'throttle 0.10000\n']
+
+
+def test_without_a_ramp_the_throttle_asked_is_the_throttle_sent(monkeypatch):
+    from types import SimpleNamespace as NS
+    use_clock(monkeypatch,100.)
+    port=FakePort()
+    n=make_driver(serial_port=port,pico_running=True)
+    n.on_command('throttle',NS(data=1.))
+    n.on_command('throttle',NS(data=-1.))
+    assert port.written==[b'throttle 1.00000\n',b'throttle -1.00000\n']
+
+
+def test_one_command_at_neutral_before_the_other_direction(monkeypatch):
+    from types import SimpleNamespace as NS
+    clock=use_clock(monkeypatch,100.)
+    port=FakePort()
+    n=make_driver(serial_port=port,pico_running=True,neutral_on_reverse=True)
+    for clock.t,asked in ((100.,.5),(100.1,-.5),(100.2,-.5)):
+        n.on_command('throttle',NS(data=asked))
+    assert port.written==[b'throttle 0.50000\n',b'throttle 0.00000\n',b'throttle -0.50000\n']
+
+
+def test_after_a_pause_the_ramp_starts_from_neutral_again(monkeypatch):
+    # the Pico stopped the motor meanwhile: the driver must not go on from where it was
+    from types import SimpleNamespace as NS
+    clock=use_clock(monkeypatch,100.)
+    port=FakePort()
+    n=make_driver(serial_port=port,pico_running=True,throttle_ramp=2.)
+    for clock.t in (100.,100.1,100.2):
+        n.on_command('throttle',NS(data=1.))
+    clock.t=101.
+    n.on_command('throttle',NS(data=1.))
+    assert port.written[-1]==b'throttle 0.20000\n'

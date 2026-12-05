@@ -74,15 +74,28 @@ class PicoAckermannDriver(Node):
         self.port = self.declare_parameter(
             'port', '/dev/pico-ackermann').value
         self.baud = self.declare_parameter('baud', 115200).value
-        # Commands go to the Pico as they arrive; this rate only resends them (the Pico stops a
+        # Commands go to the Pico as they arrive, and only then: nothing here repeats one. This rate
+        # is for reading the port, /actuators/state and an idle channel's stop. (Until 2026-12-05 the
+        # latest command was sent again at this rate while it was younger than input_timeout: then a
+        # sender that went quiet was only noticed here, and the Pico's watchdog never saw it.) (the Pico stops a
         # channel after ~0.5 s without one), stops stale channels, reads the port and publishes
         # /actuators/state. At 50 Hz the wake-ups of this Python node, not the serial writes,
         # were its CPU (2026-09-30).
         send_hz = self.declare_parameter('send_hz', 10.0).value
         self.command_limit = self.declare_parameter(
             'command_limit', 1.0).value
+        # No command for this long: stop. The Pico decides that, by itself (WATCHDOG_MS in its
+        # firmware, 0.5 s): it is the last in the chain, so whichever link before it goes quiet, it
+        # hears nothing and stops. This value must be the firmware's; here it only says from when a
+        # channel is REPORTED stopped, and from when the Pico is told so again each second.
         self.input_timeout = self.declare_parameter(
-            'input_timeout', 0.25).value
+            'input_timeout', 0.5).value
+        # How the throttle is let out (here, not in the firmware): speeding up by at most this many
+        # command units a second (0: at once; slowing is always at once), and one command at neutral
+        # before the other direction.
+        self.throttle_ramp = self.declare_parameter('throttle_ramp', 0.0).value
+        self.neutral_on_reverse = self.declare_parameter('neutral_on_reverse', False).value
+        self.throttle_out = (0.0, None)  # the throttle last sent, and when (monotonic ns)
 
         if not channels:
             raise ValueError('channels must not be empty')
@@ -144,12 +157,30 @@ class PicoAckermannDriver(Node):
             return
         limit = getattr(self, 'channel_limits', {}).get(channel, self.command_limit)
         state[:] = [clamp_command(message.data, limit), now, None]
+        if channel == 'throttle':
+            state[0] = self.let_out(state[0], now)
         # Out now, not at the next keep-alive tick; only publish state immediately when the
         # delivered value actually changed (tick() already publishes steady state at send_hz).
         prev = self.delivered.get(channel)
         if not self.command_conflict and self.send_command(channel, state[0]):
             if self.delivered.get(channel) != prev:
                 self.publish_state()
+
+    def let_out(self, wanted, now):
+        """The throttle to send for the one asked: the ramp and the neutral before reversing."""
+        ramp = getattr(self, 'throttle_ramp', 0.0)
+        last, at = getattr(self, 'throttle_out', (0.0, None))
+        if at is None or now - at >= int(self.input_timeout * 1_000_000_000):
+            last, elapsed = 0.0, 0.1  # the Pico has stopped it since: from neutral, one command's worth
+        else:
+            elapsed = (now - at) / 1e9
+        if getattr(self, 'neutral_on_reverse', False) and wanted * last < 0:
+            wanted = 0.0
+        elif ramp > 0 and abs(wanted) > abs(last):
+            step = ramp * elapsed
+            wanted = last + max(-step, min(step, wanted - last))
+        self.throttle_out = (wanted, now)
+        return wanted
 
     def send_command(self, channel, value):
         """Write a command; on success record the value the Pico parses as delivered."""
@@ -184,8 +215,8 @@ class PicoAckermannDriver(Node):
                 and now - updated_ns < timeout_ns
             )
             if fresh:
-                self.send_command(channel, value)
-            elif stopped_ns is None or now - stopped_ns >= STOP_REPEAT_NS:
+                continue  # it went out when it came; it is not repeated
+            if stopped_ns is None or now - stopped_ns >= STOP_REPEAT_NS:
                 self.send_stop(channel, now)
         self.publish_state()
 
